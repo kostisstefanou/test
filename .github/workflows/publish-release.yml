@@ -1,0 +1,145 @@
+# Verifies and publishes a FuturaeAuth2SDK release (steps 4–5 of the release flow).
+#
+# The private source repo's CI (Bitrise) builds and signs the XCFramework and uploads it to a
+# *draft* release. A maintainer then opens a release PR here with the generated bundle.
+#
+#   On the PR:       verify that Package.swift points at the draft's zip with a matching checksum,
+#                    so a wrong bundle is caught before merge and before any tag exists.
+#   On the tag push: verify again, publish the draft, deploy the DocC site to GitHub Pages.
+#
+# Release tags are never moved or deleted. Run manually (workflow_dispatch) to retry a failed
+# publish or redeploy docs for an existing tag.
+name: Publish release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v3.2.6)
+        required: true
+        type: string
+
+# One run per release tag (manual runs use the input tag, so a retry queues behind the tag-push run)
+# or per PR. Only PR checks are cancelled when superseded; a publish run is never cancelled midway,
+# which could leave a pushed tag with an unpublished draft or a release without docs.
+concurrency:
+  group: publish-release-${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # draft releases are only visible to tokens with write access
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # PR: the merge result. Tag push / manual run: the tagged commit.
+          ref: ${{ github.event_name != 'pull_request' && format('refs/tags/{0}', inputs.tag || github.ref_name) || '' }}
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            # The release this PR is for is the one Package.swift points at.
+            tag=$(sed -n 's|^ *url: *"[^"]*/releases/download/\([^/"]*\)/[^"]*".*|\1|p' Package.swift)
+          else
+            tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$tag' is not a release tag (expected vX.Y.Z or vX.Y.Z-pre)"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
+
+      - name: Verify Package.swift against the release asset
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          zip_name="FuturaeAuth2SDK-${TAG#v}.xcframework.zip"
+          gh release download "$TAG" --pattern "$zip_name" --dir "$RUNNER_TEMP/asset"
+
+          # The url must point at this release's asset (a hand-edited typo would pass the checksum
+          # check but break SPM after publishing).
+          expected_url="https://github.com/${GH_REPO}/releases/download/${TAG}/${zip_name}"
+          url=$(sed -n 's/^ *url: *"\([^"]*\)".*/\1/p' Package.swift)
+          if [[ "$url" != "$expected_url" ]]; then
+            echo "::error file=Package.swift::url is '$url', expected '$expected_url'"
+            exit 1
+          fi
+
+          # SPM's checksum is the SHA-256 of the zip.
+          checksum=$(sed -n 's/^ *checksum: *"\([0-9a-f]\{64\}\)".*/\1/p' Package.swift)
+          actual=$(sha256sum "$RUNNER_TEMP/asset/$zip_name" | cut -d' ' -f1)
+          if [[ "$checksum" != "$actual" ]]; then
+            echo "::error file=Package.swift::checksum '$checksum' does not match the release asset ($actual)"
+            exit 1
+          fi
+          echo "✓ Package.swift matches $zip_name ($actual)"
+
+  publish:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # publish the draft release
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - name: Publish the draft
+        run: |
+          set -euo pipefail
+          if [[ "$(gh release view "$TAG" --json isDraft -q .isDraft)" == "true" ]]; then
+            gh release edit "$TAG" --draft=false
+            echo "✓ Published $TAG"
+          else
+            echo "Release $TAG is already published"
+          fi
+
+  docs:
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    # Pages deploys from different releases run one at a time: a running deploy is never cancelled,
+    # and GitHub keeps only the newest pending one, so the latest release's docs end up live.
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write      # deploy GitHub Pages
+      id-token: write   # required by actions/deploy-pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+    steps:
+      - name: Download docs site
+        run: |
+          set -euo pipefail
+          docs_zip="FuturaeAuth2SDK-docs-${TAG#v}.zip"
+          gh release download "$TAG" --pattern "$docs_zip" --dir "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/site"
+          unzip -q "$RUNNER_TEMP/$docs_zip" -d "$RUNNER_TEMP/site"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4
